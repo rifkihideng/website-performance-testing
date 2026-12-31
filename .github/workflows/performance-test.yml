@@ -1,0 +1,279 @@
+name: Website Performance Testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Performance test scenario to run'
+        required: true
+        default: 'smoke'
+        type: choice
+        options:
+          - smoke
+          - load
+          - stress
+          - spike
+          - soak
+      base_url:
+        description: 'Target website URL (leave empty to use the BASE_URL repository secret)'
+        required: false
+        default: ''
+      vus:
+        description: 'Optional override: VUs (smoke/load/soak), max VUs (stress), peak VUs (spike)'
+        required: false
+        default: ''
+      duration:
+        description: 'Optional override: test duration, e.g. 30s, 3m'
+        required: false
+        default: ''
+
+env:
+  BASE_URL: ${{ github.event.inputs.base_url || secrets.BASE_URL }}
+  SCENARIO: ${{ github.event.inputs.scenario }}
+
+permissions:
+  contents: read
+
+jobs:
+  performance-test:
+    name: 'Performance test: ${{ github.event.inputs.scenario }}'
+    runs-on: self-hosted
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate target URL
+        id: validate-url
+        run: |
+          $url = "$env:BASE_URL".Trim()
+          if (-not $url) {
+            Write-Host '::error::BASE_URL is empty. Set the BASE_URL repository secret or provide the base_url workflow input.'
+            exit 1
+          }
+          if ($url -notmatch '^https?://[^\s]+$') {
+            Write-Host '::error::BASE_URL must be a valid absolute http:// or https:// URL.'
+            exit 1
+          }
+          if ($url -match '^https?://[^/@\s]+@') {
+            Write-Host '::error::BASE_URL must not contain embedded credentials.'
+            exit 1
+          }
+          try {
+            $hostOnly = ([System.Uri]$url).Host
+            Write-Host "::notice::Target website host: $hostOnly"
+          } catch {
+            Write-Host '::error::BASE_URL could not be parsed as a URL.'
+            exit 1
+          }
+
+      - name: Verify k6 installation
+        id: setup-k6
+        run: |
+          $k6 = Get-Command k6 -ErrorAction SilentlyContinue
+          if (-not $k6) {
+            Write-Host 'k6 not found on PATH. Attempting to install with winget...'
+            winget install --id GrafanaLabs.k6 --exact --silent --accept-source-agreements --accept-package-agreements
+            $k6 = Get-Command k6 -ErrorAction SilentlyContinue
+          }
+          if (-not $k6) {
+            $candidates = @(
+              "$env:ProgramFiles\k6\k6.exe",
+              "${env:ProgramFiles(x86)}\k6\k6.exe",
+              "$env:LOCALAPPDATA\Programs\k6\k6.exe",
+              "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Grafana.k6_*\k6.exe"
+            )
+            $found = $null
+            foreach ($candidate in $candidates) {
+              $hit = Get-ChildItem -Path $candidate -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($hit) { $found = $hit.FullName; break }
+            }
+            if ($found) {
+              $k6Dir = Split-Path -Path $found -Parent
+              Add-Content -Path $env:GITHUB_PATH -Value $k6Dir
+              Write-Host "k6 found at: $found"
+            } else {
+              Write-Host '::error::k6 is not installed and could not be installed automatically. See README.md for manual installation instructions.'
+              exit 1
+            }
+          }
+          k6 version
+
+      - name: Run k6 scenario
+        id: run-k6
+        continue-on-error: true
+        run: |
+          $scenario = "$env:SCENARIO".ToLower()
+          if ([string]::IsNullOrWhiteSpace($scenario)) { $scenario = 'smoke' }
+          $script = "tests/scenarios/$scenario-test.js"
+          if (-not (Test-Path -LiteralPath $script)) {
+            Write-Host "::error::Scenario script not found: $script"
+            exit 2
+          }
+
+          $vusInput = '${{ github.event.inputs.vus }}'.Trim()
+          $durInput = '${{ github.event.inputs.duration }}'.Trim()
+
+          $vusEnv = switch ($scenario) {
+            'smoke'   { 'SMOKE_VUS' }
+            'load'    { 'LOAD_VUS' }
+            'stress'  { 'STRESS_MAX_VUS' }
+            'spike'   { 'SPIKE_PEAK_VUS' }
+            'soak'    { 'SOAK_VUS' }
+            default   { '' }
+          }
+          $durEnv = switch ($scenario) {
+            'smoke'   { 'SMOKE_DURATION' }
+            'load'    { 'LOAD_DURATION' }
+            'stress'  { 'STRESS_RAMP_DURATION' }
+            'spike'   { 'SPIKE_PEAK_DURATION' }
+            'soak'    { 'SOAK_DURATION' }
+            default   { '' }
+          }
+          if ($vusEnv -and $vusInput -ne '') { Set-Item -Path "env:$vusEnv" -Value $vusInput }
+          if ($durEnv -and $durInput -ne '') { Set-Item -Path "env:$durEnv" -Value $durInput }
+
+          $env:RUN_TS = Get-Date -Format 'yyyyMMdd-HHmmss'
+          New-Item -ItemType Directory -Force -Path 'reports\raw' | Out-Null
+
+          Write-Host "Running scenario '$scenario' ..."
+          k6 run $script
+          $exitCode = $LASTEXITCODE
+          "K6_EXIT_CODE=$exitCode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "k6 exit code: $exitCode"
+
+      - name: Generate HTML and JSON reports
+        id: generate-report
+        if: always()
+        run: |
+          $scenario = "$env:SCENARIO".ToLower()
+          if ([string]::IsNullOrWhiteSpace($scenario)) { $scenario = 'smoke' }
+          $raw = Get-ChildItem -Path 'reports\raw' -Filter "$scenario-*.json" -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($raw) {
+            "RAW_JSON=$($raw.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            if (Get-Command node -ErrorAction SilentlyContinue) {
+              node scripts/generate-report.js --json $raw.FullName
+            } else {
+              Write-Host '::warning::Node.js is not on PATH; HTML report generation skipped. Install Node.js on the runner for HTML reports.'
+            }
+          } else {
+            Write-Host '::warning::No raw k6 summary was produced. Skipping report generation.'
+            'RAW_JSON=' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Evaluate quality gate
+        id: quality-gate
+        if: always()
+        run: |
+          $exitCode = '${{ steps.run-k6.outputs.K6_EXIT_CODE }}'
+          $rawJson = '${{ steps.generate-report.outputs.RAW_JSON }}'
+          $passed = $false
+          $reason = 'No test summary was produced (test script error or target unreachable).'
+
+          if ($rawJson -and (Test-Path -LiteralPath $rawJson)) {
+            $json = Get-Content -Raw -LiteralPath $rawJson | ConvertFrom-Json
+            $passed = [bool]$json.passed
+            if ($passed) { $reason = '' } else { $reason = 'One or more performance thresholds were breached.' }
+          }
+
+          if ($exitCode -and $exitCode -ne '0' -and $exitCode -ne '99') {
+            $passed = $false
+            $reason = "Test script errored (k6 exit code $exitCode)."
+          }
+
+          $gate = 'FAIL'
+          if ($passed) { $gate = 'PASS' }
+          "QUALITY_GATE=$gate" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if (-not $passed) { Write-Host "::warning::Quality gate FAILED: $reason" }
+          else { Write-Host '::notice::Quality gate PASSED.' }
+          Write-Host "quality_gate=$gate"
+
+      - name: Write job summary
+        id: summary
+        if: always()
+        run: |
+          function FormatVal($value, [string]$suffix = '') {
+            if ($null -eq $value) { return 'n/a' }
+            return ('{0}{1}' -f $value, $suffix)
+          }
+
+          $scenario = "$env:SCENARIO".ToLower()
+          if ([string]::IsNullOrWhiteSpace($scenario)) { $scenario = 'smoke' }
+          $rawJson = '${{ steps.generate-report.outputs.RAW_JSON }}'
+          $gate = '${{ steps.quality-gate.outputs.QUALITY_GATE }}'
+          if ([string]::IsNullOrWhiteSpace($gate)) { $gate = 'FAIL' }
+
+          $lines = @(
+            '# Performance Test Summary',
+            '',
+            '| Item | Value |',
+            '| --- | --- |',
+            "| Scenario | ``$scenario`` |",
+            "| Quality gate | ``$gate`` |"
+          )
+
+          if ($rawJson -and (Test-Path -LiteralPath $rawJson)) {
+            $j = Get-Content -Raw -LiteralPath $rawJson | ConvertFrom-Json
+            $m = $j.metrics
+            $duration = 'n/a'
+            if ($null -ne $j.duration_ms) { $duration = "$([math]::Round([double]$j.duration_ms / 1000, 1)) s" }
+            $errRate = 'n/a'
+            if ($null -ne $m.http_error_rate) { $errRate = "$([math]::Round([double]$m.http_error_rate * 100, 2)) %" }
+
+            $lines += "| Target website | $($j.target) |"
+            $lines += "| Started (UTC) | $($j.started_at) |"
+            $lines += "| Finished (UTC) | $($j.finished_at) |"
+            $lines += "| Duration | $duration |"
+            $lines += "| Total requests | $(FormatVal $m.total_requests) |"
+            $lines += "| Failed requests | $(FormatVal $m.failed_requests) |"
+            $lines += "| HTTP error rate | $errRate |"
+            $lines += "| Avg response time | $(FormatVal $m.average_response_time_ms ' ms') |"
+            $lines += "| P95 latency | $(FormatVal $m.p95_latency_ms ' ms') |"
+            $lines += "| P99 latency | $(FormatVal $m.p99_latency_ms ' ms') |"
+            $lines += "| Throughput | $(FormatVal $m.requests_per_second ' req/s') |"
+            $lines += "| Virtual users (max) | $(FormatVal $m.virtual_users) |"
+            $lines += ''
+            $lines += '### Thresholds'
+            $lines += '| Metric | Expression | Result |'
+            $lines += '| --- | --- | --- |'
+            if ($j.thresholds) {
+              foreach ($t in $j.thresholds) {
+                $res = 'FAIL'
+                if ($t.passed) { $res = 'PASS' }
+                $lines += "| $($t.metric) | ``$($t.expression)`` | $res |"
+              }
+            }
+          } else {
+            $lines += '| Note | No test summary was produced for this run. |'
+          }
+
+          $lines += ''
+          $lines += 'Download the **performance report** artifact for the full standalone HTML report.'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join [Environment]::NewLine)
+
+      - name: Upload reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-report-${{ github.event.inputs.scenario }}-${{ github.run_id }}
+          path: |
+            reports/*.html
+            reports/*.json
+            reports/raw/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce quality gate
+        if: always()
+        run: |
+          $gate = '${{ steps.quality-gate.outputs.QUALITY_GATE }}'
+          if ($gate -ne 'PASS') {
+            Write-Host '::error::Quality gate FAILED. Review the job summary and the uploaded performance report artifact.'
+            exit 1
+          }
+          Write-Host '::notice::Quality gate PASSED.'

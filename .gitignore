@@ -1,0 +1,15 @@
+# Node
+node_modules/
+
+# Generated test results (keep the placeholder files)
+reports/*.html
+reports/*.json
+reports/raw/*
+!reports/.gitkeep
+!reports/raw/.gitkeep
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

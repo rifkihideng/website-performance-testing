@@ -1,0 +1,10 @@
+{
+  "name": "website-performance-testing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone website performance testing automation with Grafana k6 and GitHub Actions.",
+  "scripts": {
+    "report": "node scripts/generate-report.js"
+  }
+}
